@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 
-const MAX_PHOTOS = 60;
+const PAGE_SIZE = 100;
+const CURSOR_LIMIT = 512;
 const SIGNED_URL_LIFETIME_SECONDS = 60 * 60;
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -12,6 +13,13 @@ const JSON_HEADERS = {
 export default async (request) => {
   if (request.method !== "GET") {
     return jsonResponse({ error: "Method not allowed" }, 405, { Allow: "GET" });
+  }
+
+  let cursor;
+  try {
+    cursor = decodeCursor(new URL(request.url).searchParams.get("cursor"));
+  } catch {
+    return jsonResponse({ error: "Invalid gallery cursor" }, 400, { "Cache-Control": "no-store" });
   }
 
   const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL);
@@ -30,23 +38,38 @@ export default async (request) => {
   });
 
   try {
-    const { data: rows, error: rowsError } = await supabase
+    let query = supabase
       .from("gallery_uploads")
       .select("id, storage_path, caption, approved_at, created_at")
       .eq("status", "approved")
       .order("approved_at", { ascending: false, nullsFirst: false })
       .order("created_at", { ascending: false })
-      .limit(MAX_PHOTOS);
+      .order("id", { ascending: false });
+
+    if (cursor) {
+      const { approvedAt, createdAt, id } = cursor;
+      if (approvedAt === null) {
+        query = query.is("approved_at", null)
+          .or(`created_at.lt.${createdAt},and(created_at.eq.${createdAt},id.lt.${id})`);
+      } else {
+        query = query.or(`approved_at.lt.${approvedAt},approved_at.is.null,and(approved_at.eq.${approvedAt},created_at.lt.${createdAt}),and(approved_at.eq.${approvedAt},created_at.eq.${createdAt},id.lt.${id})`);
+      }
+    }
+    const { data: rows, error: rowsError } = await query.limit(PAGE_SIZE + 1);
 
     if (rowsError) {
       console.error("Approved gallery query failed", { code: rowsError.code });
       return jsonResponse({ error: "Gallery is temporarily unavailable" }, 503);
     }
 
-    const validRows = (rows || []).filter(isValidGalleryRow);
+    const sourceRows = (rows || []).slice(0, PAGE_SIZE);
+    const nextCursor = (rows || []).length > PAGE_SIZE
+      ? encodeCursor(sourceRows[sourceRows.length - 1])
+      : null;
+    const validRows = sourceRows.filter(isValidGalleryRow);
 
     if (validRows.length === 0) {
-      return jsonResponse({ photos: [] }, 200);
+      return jsonResponse({ photos: [], nextCursor }, 200);
     }
 
     const paths = validRows.map((row) => row.storage_path);
@@ -77,12 +100,37 @@ export default async (request) => {
       }];
     });
 
-    return jsonResponse({ photos }, 200);
+    return jsonResponse({ photos, nextCursor }, 200);
   } catch (error) {
     console.error("Gallery function failed", { name: error?.name || "Error" });
     return jsonResponse({ error: "Gallery is temporarily unavailable" }, 503);
   }
 };
+
+// Cursors describe the last source row, not the signed subset. The final
+// ID ordering breaks timestamp ties; null approvals sort after all dates.
+function decodeCursor(value) {
+  if (value === null) return null;
+  if (!value || value.length > CURSOR_LIMIT || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("Invalid cursor");
+  const cursor = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+  const timestamp = (s) => typeof s === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(s) &&
+    Number.isFinite(Date.parse(s));
+  if (!cursor || !(cursor.approvedAt === null || timestamp(cursor.approvedAt)) ||
+      !timestamp(cursor.createdAt) ||
+      typeof cursor.id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cursor.id)) {
+    throw new Error("Invalid cursor");
+  }
+  return cursor;
+}
+
+function encodeCursor(row) {
+  const token = Buffer.from(JSON.stringify({
+    approvedAt: row.approved_at ?? null, createdAt: row.created_at, id: row.id
+  })).toString("base64url");
+  decodeCursor(token);
+  return token;
+}
 
 function normalizeSupabaseUrl(value) {
   try {
@@ -115,3 +163,4 @@ function jsonResponse(body, status, extraHeaders = {}) {
     headers: { ...JSON_HEADERS, ...extraHeaders }
   });
 }
+
