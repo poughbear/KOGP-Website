@@ -9,7 +9,7 @@
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/asset_folder/favicon-32x32.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/asset_folder/apple-touch-icon.png">
-  <link rel="stylesheet" href="/gallery/gallery.css">
+  <link rel="stylesheet" href="/gallery/gallery.css?v=3">
 </head>
 <body>
   <a class="skip-link" href="#gallery-content">Skip to photos</a>
@@ -86,6 +86,11 @@
 
         <div class="gallery-grid" id="gallery-grid" aria-busy="true" hidden></div>
 
+        <div class="gallery-pagination" id="gallery-pagination" hidden>
+          <button class="share-button" id="load-more-button" type="button">Load More</button>
+          <p id="pagination-status" role="status" aria-live="polite"></p>
+        </div>
+
         <section class="empty-state" id="empty-state" hidden>
           <div class="empty-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M4 7h3l1.4-2h7.2L17 7h3v12H4zM12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"/></svg>
@@ -124,6 +129,7 @@
     <small>© 2026 Krewe of Grady Pough, Sr. · Mobile, Alabama</small>
   </footer>
 
-  <script src="/gallery/gallery.js" defer></script>
+  <script src="/gallery/gallery.js?v=3" defer></script>
 </body>
 </html>
+

@@ -1,7 +1,8 @@
 (() => {
   "use strict";
 
-  const GALLERY_ENDPOINT = "/.netlify/functions/gallery";
+  const GALLERY_ENDPOINT = "/.netlify/functions/gallery?v=3";
+  const gallerySeed = crypto.randomUUID();
   const LOAD_TIMEOUT_MS = 15000;
   const SLIDE_INTERVAL_MS = 4000;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -11,6 +12,9 @@
     empty: document.querySelector("#empty-state"),
     error: document.querySelector("#error-state"),
     retry: document.querySelector("#retry-button"),
+    pagination: document.querySelector("#gallery-pagination"),
+    loadMore: document.querySelector("#load-more-button"),
+    paginationStatus: document.querySelector("#pagination-status"),
     viewSwitch: document.querySelector("#view-switch"),
     slideshowViewButton: document.querySelector("#slideshow-view-button"),
     thumbnailViewButton: document.querySelector("#thumbnail-view-button"),
@@ -36,8 +40,12 @@
   let activePhotoIndex = 0;
   let slideshowPlaying = !reducedMotion.matches;
   let slideshowTimer = null;
+  let nextCursor = null;
+  let loadingMore = false;
+  let galleryLoaded = false;
 
   elements.retry.addEventListener("click", loadGallery);
+  elements.loadMore.addEventListener("click", loadMorePhotos);
   elements.slideshowViewButton.addEventListener("click", () => setGalleryMode("slideshow"));
   elements.thumbnailViewButton.addEventListener("click", () => setGalleryMode("thumbnails"));
   elements.slideshowPrevious.addEventListener("click", () => showAdjacentSlide(-1));
@@ -69,13 +77,12 @@
 
   loadGallery();
 
-  async function loadGallery() {
-    setView("loading");
+  async function fetchGalleryPage(cursor = null) {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), LOAD_TIMEOUT_MS);
-
     try {
-      const response = await fetch(GALLERY_ENDPOINT, {
+      const endpoint = GALLERY_ENDPOINT + "&seed=" + encodeURIComponent(gallerySeed) + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+      const response = await fetch(endpoint, {
         method: "GET",
         headers: { Accept: "application/json" },
         cache: "no-store",
@@ -84,28 +91,88 @@
       });
 
       if (!response.ok) throw new Error(`Gallery request returned ${response.status}`);
-
       const payload = await response.json();
-      if (!payload || !Array.isArray(payload.photos)) throw new Error("Gallery response was invalid");
-
-      photos = shufflePhotos(payload.photos.filter(isValidPhoto));
-      activeSlideIndex = 0;
-      activePhotoIndex = 0;
-
-      if (photos.length === 0) {
-        setView("empty");
-        return;
+      if (!payload || !Array.isArray(payload.photos) ||
+          (payload.nextCursor != null && (typeof payload.nextCursor !== "string" ||
+             !payload.nextCursor || payload.nextCursor === cursor))) {
+        throw new Error("Gallery response was invalid");
       }
-
-      renderPhotos();
-      updateSlideshow();
-      setView("gallery");
-    } catch (error) {
-      console.error("Gallery could not be loaded:", error.name);
-      setView("error");
+      return payload;
     } finally {
       window.clearTimeout(timeout);
     }
+  }
+
+  async function loadGallery() {
+    galleryLoaded = false;
+    nextCursor = null;
+    setView("loading");
+    updatePagination();
+    try {
+      const payload = await fetchGalleryPage();
+      photos = [];
+      appendPhotos(payload.photos);
+      nextCursor = payload.nextCursor || null;
+      activeSlideIndex = 0;
+      activePhotoIndex = 0;
+      galleryLoaded = true;
+      setView(photos.length ? "gallery" : "empty");
+      updatePagination();
+    } catch (error) {
+      console.error("Gallery could not be loaded:", error.name);
+      setView("error");
+    }
+  }
+
+  async function loadMorePhotos() {
+    if (!galleryLoaded || loadingMore || !nextCursor) return;
+    loadingMore = true;
+    updatePagination("Loading more photos…");
+    try {
+      const payload = await fetchGalleryPage(nextCursor);
+      const previousCount = photos.length;
+      appendPhotos(payload.photos);
+      nextCursor = payload.nextCursor || null;
+      if (previousCount === 0 && photos.length > 0) setView("gallery");
+      else if (galleryMode === "slideshow") {
+        // Keep the current image and timer; only its count changes.
+        elements.slideshowCount.textContent = `Photo ${activeSlideIndex + 1} of ${photos.length}`;
+      }
+      if (previousCount === 1 && photos.length > 1 && galleryMode === "slideshow") {
+        updateSlideshow();
+        scheduleNextSlide();
+      }
+      updatePagination(photos.length === previousCount && nextCursor
+        ? "No displayable photos in this batch. Load more to continue."
+        : nextCursor ? `${photos.length} photos loaded.` : `All available photos loaded (${photos.length}).`);
+    } catch (error) {
+      console.error("More gallery photos could not be loaded:", error.name);
+      updatePagination("Couldn’t load more photos. Please try again.");
+    } finally {
+      loadingMore = false;
+      elements.loadMore.disabled = false;
+      elements.loadMore.textContent = "Load More";
+    }
+  }
+
+  function appendPhotos(items) {
+    const seen = new Set(photos.map(photo => photo.id));
+    const additions = shufflePhotos(items.filter(photo => {
+      if (!isValidPhoto(photo) || seen.has(photo.id)) return false;
+      seen.add(photo.id);
+      return true;
+    }));
+    const start = photos.length;
+    photos.push(...additions);
+    renderPhotos(start);
+  }
+
+  function updatePagination(message = "") {
+    elements.pagination.hidden = !galleryLoaded || (!nextCursor && !message);
+    elements.loadMore.hidden = !nextCursor;
+    elements.loadMore.disabled = loadingMore;
+    elements.loadMore.textContent = loadingMore ? "Loading…" : "Load More";
+    elements.paginationStatus.textContent = message || (nextCursor ? `${photos.length} photos loaded.` : "");
   }
 
   function isValidPhoto(photo) {
@@ -130,10 +197,9 @@
     return shuffled;
   }
 
-  function renderPhotos() {
-    elements.grid.replaceChildren();
-
-    photos.forEach((photo, index) => {
+  function renderPhotos(start = 0) {
+    photos.slice(start).forEach((photo, offset) => {
+      const index = start + offset;
       const card = document.createElement("figure");
       card.className = "photo-card";
 
@@ -296,3 +362,4 @@
     elements.viewerNext.hidden = singlePhoto;
   }
 })();
+
