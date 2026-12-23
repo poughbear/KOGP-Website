@@ -1,7 +1,9 @@
 import { createClient } from "@supabase/supabase-js";
+import { createHash, randomUUID } from "node:crypto";
 
 const PAGE_SIZE = 100;
-const CURSOR_LIMIT = 512;
+const QUERY_BATCH_SIZE = 1000;
+const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const SIGNED_URL_LIFETIME_SECONDS = 60 * 60;
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -15,11 +17,11 @@ export default async (request) => {
     return jsonResponse({ error: "Method not allowed" }, 405, { Allow: "GET" });
   }
 
-  let cursor;
-  try {
-    cursor = decodeCursor(new URL(request.url).searchParams.get("cursor"));
-  } catch {
-    return jsonResponse({ error: "Invalid gallery cursor" }, 400, { "Cache-Control": "no-store" });
+  const params = new URL(request.url).searchParams;
+  const seed = params.get("seed") ?? randomUUID();
+  const cursor = params.get("cursor");
+  if (!UUID_PATTERN.test(seed) || (cursor !== null && (!params.has("seed") || !UUID_PATTERN.test(cursor)))) {
+    return jsonResponse({ error: "Invalid gallery pagination" }, 400, { "Cache-Control": "no-store" });
   }
 
   const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL);
@@ -38,34 +40,37 @@ export default async (request) => {
   });
 
   try {
-    let query = supabase
-      .from("gallery_uploads")
-      .select("id, storage_path, caption, approved_at, created_at")
-      .eq("status", "approved")
-      .order("approved_at", { ascending: false, nullsFirst: false })
-      .order("created_at", { ascending: false })
-      .order("id", { ascending: false });
-
-    if (cursor) {
-      const { approvedAt, createdAt, id } = cursor;
-      if (approvedAt === null) {
-        query = query.is("approved_at", null)
-          .or(`created_at.lt.${createdAt},and(created_at.eq.${createdAt},id.lt.${id})`);
-      } else {
-        query = query.or(`approved_at.lt.${approvedAt},approved_at.is.null,and(approved_at.eq.${approvedAt},created_at.lt.${createdAt}),and(approved_at.eq.${approvedAt},created_at.eq.${createdAt},id.lt.${id})`);
+    // Shuffle the complete approved catalog by a per-visit seed rather than
+    // shuffling only the newest page. Scan metadata in bounded batches; sign
+    // image URLs only for the requested 100 photos.
+    const approvedRows = [];
+    let lastId = null;
+    for (;;) {
+      let query = supabase.from("gallery_uploads")
+        .select("id, storage_path, caption, approved_at, created_at")
+        .eq("status", "approved")
+        .order("id", { ascending: true });
+      if (lastId) query = query.gt("id", lastId);
+      const { data: rows, error: rowsError } = await query.limit(QUERY_BATCH_SIZE);
+      if (rowsError) {
+        console.error("Approved gallery query failed", { code: rowsError.code });
+        return jsonResponse({ error: "Gallery is temporarily unavailable" }, 503);
       }
+      if (!rows?.length) break;
+      approvedRows.push(...rows);
+      const endId = rows[rows.length - 1].id;
+      if (endId === lastId) throw new Error("Gallery query did not advance");
+      lastId = endId;
+      if (rows.length < QUERY_BATCH_SIZE) break;
     }
-    const { data: rows, error: rowsError } = await query.limit(PAGE_SIZE + 1);
-
-    if (rowsError) {
-      console.error("Approved gallery query failed", { code: rowsError.code });
-      return jsonResponse({ error: "Gallery is temporarily unavailable" }, 503);
-    }
-
-    const sourceRows = (rows || []).slice(0, PAGE_SIZE);
-    const nextCursor = (rows || []).length > PAGE_SIZE
-      ? encodeCursor(sourceRows[sourceRows.length - 1])
-      : null;
+    const cursorRank = cursor ? randomRank(seed, cursor) : null;
+    const remaining = approvedRows
+      .map(row => ({ row, rank: randomRank(seed, row.id) }))
+      .filter(({ row, rank }) => cursorRank === null || rank > cursorRank ||
+        (rank === cursorRank && row.id > cursor))
+      .sort((a, b) => a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : a.row.id.localeCompare(b.row.id));
+    const sourceRows = remaining.slice(0, PAGE_SIZE).map(item => item.row);
+    const nextCursor = remaining.length > PAGE_SIZE ? sourceRows[sourceRows.length - 1].id : null;
     const validRows = sourceRows.filter(isValidGalleryRow);
 
     if (validRows.length === 0) {
@@ -107,29 +112,10 @@ export default async (request) => {
   }
 };
 
-// Cursors describe the last source row, not the signed subset. The final
-// ID ordering breaks timestamp ties; null approvals sort after all dates.
-function decodeCursor(value) {
-  if (value === null) return null;
-  if (!value || value.length > CURSOR_LIMIT || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("Invalid cursor");
-  const cursor = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
-  const timestamp = (s) => typeof s === "string" &&
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(s) &&
-    Number.isFinite(Date.parse(s));
-  if (!cursor || !(cursor.approvedAt === null || timestamp(cursor.approvedAt)) ||
-      !timestamp(cursor.createdAt) ||
-      typeof cursor.id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cursor.id)) {
-    throw new Error("Invalid cursor");
-  }
-  return cursor;
-}
-
-function encodeCursor(row) {
-  const token = Buffer.from(JSON.stringify({
-    approvedAt: row.approved_at ?? null, createdAt: row.created_at, id: row.id
-  })).toString("base64url");
-  decodeCursor(token);
-  return token;
+// Stable random order within a visit; the cursor stays valid even if that
+// approved row is subsequently removed. Each fresh seed gives a new sample.
+function randomRank(seed, id) {
+  return createHash("sha256").update(seed).update(":").update(id).digest("hex");
 }
 
 function normalizeSupabaseUrl(value) {
