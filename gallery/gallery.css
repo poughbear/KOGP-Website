@@ -670,3 +670,16 @@ a { color: inherit; }
   html { scroll-behavior: auto; }
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+.gallery-pagination {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  margin-top: 24px;
+  text-align: center;
+  font-family: var(--sans);
+}
+.gallery-pagination p { margin: 0; color: var(--muted); font-size: .85rem; }
+.gallery-pagination .share-button:focus-visible { outline: 3px solid var(--purple-mid); outline-offset: 3px; }
+.gallery-pagination .share-button:disabled { cursor: wait; opacity: .65; }
+
