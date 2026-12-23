@@ -69,41 +69,42 @@ export default async (request) => {
       .filter(({ row, rank }) => cursorRank === null || rank > cursorRank ||
         (rank === cursorRank && row.id > cursor))
       .sort((a, b) => a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : a.row.id.localeCompare(b.row.id));
-    const sourceRows = remaining.slice(0, PAGE_SIZE).map(item => item.row);
-    const nextCursor = remaining.length > PAGE_SIZE ? sourceRows[sourceRows.length - 1].id : null;
-    const validRows = sourceRows.filter(isValidGalleryRow);
-
-    if (validRows.length === 0) {
-      return jsonResponse({ photos: [], nextCursor }, 200);
+    // Some approved records may point to files that no longer exist.
+    // Continue in the same random order until we have 100 signed photos or
+    // have examined the entire remaining collection.
+    const photos = [];
+    let examined = 0;
+    while (examined < remaining.length && photos.length < PAGE_SIZE) {
+      const batch = remaining.slice(examined, examined + PAGE_SIZE).map(item => item.row);
+      const validRows = batch.filter(isValidGalleryRow);
+      let signedUrlsByPath = new Map();
+      if (validRows.length) {
+        const paths = validRows.map(row => row.storage_path);
+        const { data: signedObjects, error: signingError } = await supabase.storage
+          .from("gallery")
+          .createSignedUrls(paths, SIGNED_URL_LIFETIME_SECONDS);
+        if (signingError) {
+          console.error("Gallery URL signing failed", { name: signingError.name });
+          return jsonResponse({ error: "Gallery is temporarily unavailable" }, 503);
+        }
+        signedUrlsByPath = new Map((signedObjects || [])
+          .filter(item => item?.path && item?.signedUrl && !item.error)
+          .map(item => [item.path, item.signedUrl]));
+      }
+      for (const row of batch) {
+        examined++;
+        const imageUrl = signedUrlsByPath.get(row.storage_path);
+        if (imageUrl && isValidGalleryRow(row)) {
+          photos.push({
+            id: row.id, imageUrl,
+            caption: normalizeCaption(row.caption),
+            approvedAt: row.approved_at || row.created_at
+          });
+        }
+        if (photos.length === PAGE_SIZE) break;
+      }
     }
-
-    const paths = validRows.map((row) => row.storage_path);
-    const { data: signedObjects, error: signingError } = await supabase.storage
-      .from("gallery")
-      .createSignedUrls(paths, SIGNED_URL_LIFETIME_SECONDS);
-
-    if (signingError) {
-      console.error("Gallery URL signing failed", { name: signingError.name });
-      return jsonResponse({ error: "Gallery is temporarily unavailable" }, 503);
-    }
-
-    const signedUrlsByPath = new Map(
-      (signedObjects || [])
-        .filter((item) => item?.path && item?.signedUrl && !item.error)
-        .map((item) => [item.path, item.signedUrl])
-    );
-
-    const photos = validRows.flatMap((row) => {
-      const imageUrl = signedUrlsByPath.get(row.storage_path);
-      if (!imageUrl) return [];
-
-      return [{
-        id: row.id,
-        imageUrl,
-        caption: normalizeCaption(row.caption),
-        approvedAt: row.approved_at || row.created_at
-      }];
-    });
+    const nextCursor = examined < remaining.length ? remaining[examined - 1].row.id : null;
 
     return jsonResponse({ photos, nextCursor }, 200);
   } catch (error) {
@@ -149,4 +150,3 @@ function jsonResponse(body, status, extraHeaders = {}) {
     headers: { ...JSON_HEADERS, ...extraHeaders }
   });
 }
-
